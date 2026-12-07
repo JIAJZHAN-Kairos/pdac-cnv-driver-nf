@@ -37,14 +37,17 @@ A review on 2026-12-07 found two problems with the earlier 571-sample run.
 
 | Step | Version / source | Notes |
 |---|---|---|
-| GISTIC2 | `gp_gistic2_from_seg` from Broad `GISTIC_2_0_23.tar.gz` (sha256 checked; same binary as the Gadi install), run with the MATLAB runtime v83 in `genepattern/docker-gistic` (pinned digest) | `-genegistic 1 -smallmem 1 -broad 1 -brlen 0.5 -conf 0.90 -armpeel 1 -savegene 1 -gcm extreme -ta 0.1 -td 0.1 -cap 1.5 -rx 0 -qvt 0.25`. Run on the subsets `all`, `purple_only` and `no_models`. |
+| GISTIC2 | `gp_gistic2_from_seg` from Broad `GISTIC_2_0_23.tar.gz` (sha256 checked; same binary as the Gadi install), run with the MATLAB runtime v83 in `genepattern/docker-gistic` (pinned digest) | `-genegistic 1 -smallmem 1 -broad 1 -brlen 0.5 -conf 0.90 -armpeel 1 -savegene 1 -gcm extreme -ta 0.1 -td 0.1 -cap 1.5 -rx 0 -qvt 0.25 -maxseg 20000`. With `-cap 1.5` GISTIC2's own high-level deletion flag (copy change < −1.3) can never be set (−1.5 log2 = −1.29), so homozygous deletion must be counted from the seg file. Run on the subsets `all`, `purple_only` and `no_models`. |
 | RUBIC | NKI-CCB/RUBIC `d34d5b8` | FDR 0.25, amplification/deletion levels ±0.1, 10 Mb focal threshold, 10-kb marker grid, same three degenerate-null guards as the 571 paper-parity run (hit counts in `run_summary.tsv`). |
 | CRESCENT | BioThinkLab/CRESCENT `812b242` | `only_use_focal = False`, threshold 0.5. One task per mode and chromosome; inference runs on CPU. |
 
 `SUMMARIZE` writes the following:
 - `gistic_peaks.tsv`
-- `sentinel_loci.tsv`: CDKN2A, SMAD4, KRAS, MYC, GATA6, ERBB2 and other PDAC loci, per caller and subset
-- `gistic_long_blocks.tsv`: GISTIC2 score blocks over 5 Mb, flagged if they fall outside centromeric heterochromatin
+- `sentinel_loci.tsv`: CDKN2A, SMAD4, KRAS, MYC, GATA6, ERBB2 and other PDAC loci (GENCODE v38 hg38), per caller and
+  subset; a gene with no overlapping call gets the distance to the nearest call. CRESCENT intervals that touch
+  (≤ 1 bp apart) are merged first and 1-bp fragments dropped.
+- `gistic_long_blocks.tsv`: GISTIC2 score blocks over 5 Mb; `summary.json` lists those that do not overlap a centromere
+  or the 1q12/9q12/16q11.2 heterochromatin (none in the 535 run)
 
 ## Run
 
