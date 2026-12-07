@@ -52,3 +52,19 @@ A review on 2026-12-07 found two problems with the earlier 571-sample run.
 ## Run
 
 Launched with `Result/cnv_driver_535_20261207/scripts/launch.py <name> <sha>` (Seqera API, large-disk compute environment).
+
+## Known limitations (535 run, 2026-12-07)
+
+- **Bridging across centromeres.** PCAWG holes that span a centromere are split at their midpoint like any other
+  hole. On chr18 this put the same breakpoint (18,410,019) in 43 PCAWG samples and created the 18q11.1 amplification
+  peak (residual q 0.18), which is the 18q11.2 GATA6 amplicon pushed into the centromere. It is absent from
+  `purple_only`. Treat 18q11.1 as an artifact; a future run should not bridge across a centromere.
+- **Pericentromeric and micro-segment peaks.** 1q11, 9q11, 12q11, 17p11.1 and 19q11 (PURPLE segments inside
+  centromeric satellite) and the sub-kb PURPLE peaks at 2p11.2, 22q12.1 (TTC28) and 14q23.1 are technical; filter
+  them before gene-level analyses.
+- **RUBIC and short segments.** RUBIC drops segments that contain no 10-kb grid marker (about 35,000 segments under
+  10 kb in 490 samples). Those sample × position cells are zero-filled (`run_summary.tsv`), so RUBIC is blind to
+  deletions under 10 kb.
+- **PCAWG liftover QC.** `input_qc.json` → `pcawg_liftover` now records overlap trimming between primary pieces
+  (852 Mb, 324 records in the 535 run, almost all in 1q12/9q12 heterochromatin) and primary pieces more than
+  `--liftover_window` from their source (80 pieces, all 9q12). Both are recorded, not filtered.

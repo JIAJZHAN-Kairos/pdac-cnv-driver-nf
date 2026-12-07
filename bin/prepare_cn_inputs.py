@@ -105,6 +105,11 @@ def load_pcawg(manifest, raw_bed, metadata_path, lifted_bed, window):
         primary.append(seg(m["sample"], src[rid][0], best[0] + 1, best[1], m["total_cn"], m["major_cn"],
                            m["minor_cn"], m["source"]))
         primary[-1]["record_id"] = rid
+        # recorded, not filtered: the 535 run had 80 such pieces (58.5 Mb), all in 9q12 heterochromatin
+        if best[1] < ss - window or best[0] > se + window:
+            stats["primary_pieces_far_from_source"] += 1
+            stats["primary_far_bp"] += best[1] - best[0]
+            stats[f"primary_far_chr{src[rid][0]}"] += 1
         for s, e in ps:
             if (s, e) == best:
                 continue
@@ -292,7 +297,9 @@ def main():
     pcawg_primary, pcawg_extra, lift_stats = load_pcawg(manifest, a.pcawg_raw_bed, a.pcawg_metadata,
                                                         a.pcawg_lifted_bed, a.window)
     # primary pieces first resolve their own overlaps exactly as in the 571 preparation, then extras fill holes
-    primary_rows, _, _ = normalize_only(pcawg_primary, sizes)
+    primary_rows, trimmed, dropped = normalize_only(pcawg_primary, sizes)
+    lift_stats["primary_overlap_trimmed_bp"] = trimmed
+    lift_stats["primary_overlap_dropped_records"] = dropped
     fill_rows, fill_stats = fill_only(primary_rows, pcawg_extra)
     lift_stats.update(fill_stats)
     rows, audit, qc = normalize_and_bridge(purple + primary_rows + fill_rows, sizes)
