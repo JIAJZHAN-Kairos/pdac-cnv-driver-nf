@@ -2,8 +2,9 @@
 """Build gap-free hg38 copy-number inputs for GISTIC2, RUBIC and CRESCENT.
 
 Differences from the 2026-09 571-sample preparation (Result/cnv_driver/workflow/prepare_571_cn_inputs.py):
-  1. PCAWG liftOver pieces: every piece on the source chromosome that lies near the source segment is kept
-     (the old rule kept only the longest piece, which left holes of up to ~20 Mb, e.g. 9p13-p21).
+  1. PCAWG liftOver pieces: each segment keeps its longest same-chromosome piece (the old rule, unchanged).
+     Its other same-chromosome pieces within --window of the source are used only to fill sequence that no
+     primary piece covers (they never overwrite another segment); the old rule left holes of up to ~20 Mb.
   2. Remaining holes inside a chromosome are bridged: neighbours with the same allele-specific CN are merged,
      otherwise the hole is split at its midpoint. The first and last segment of every chromosome are extended
      to the chromosome ends, so every sample covers every base of chr1-22 (GISTIC2 otherwise merges markers
@@ -22,7 +23,8 @@ from pathlib import Path
 
 
 def chrom_number(value):
-    token = str(value).removeprefix("chr")
+    token = str(value)
+    token = token[3:] if token.startswith("chr") else token
     return int(token) if token.isdigit() and 1 <= int(token) <= 22 else None
 
 
@@ -43,7 +45,7 @@ def load_sizes(fai):
     for line in open(fai):
         f = line.split("\t")
         c = chrom_number(f[0])
-        if c is not None and f[0].removeprefix("chr").isdigit():
+        if c is not None:
             sizes[c] = int(f[1])
     assert set(sizes) == set(range(1, 23)), "fai must contain chr1-22"
     return sizes
@@ -83,30 +85,108 @@ def load_pcawg(manifest, raw_bed, metadata_path, lifted_bed, window):
         c, s, e, rid = line.rstrip("\n").split("\t")[:4]
         if rid in meta:
             src[rid] = (chrom_number(c), int(s), int(e))
-    rows, stats = [], Counter()
-    seen = set()
+    pieces, stats = defaultdict(list), Counter()
     for line in open(lifted_bed):
         c, s, e, rid = line.rstrip("\n").split("\t")[:4]
         if rid not in meta:
             continue
         stats["pieces"] += 1
         chrom = chrom_number(c)
-        sc, ss, se = src[rid]
-        if chrom != sc:
+        if chrom != src[rid][0]:
             stats["pieces_other_chromosome"] += 1
             continue
-        s, e = int(s), int(e)
-        if e < ss - window or s > se + window:
-            stats["pieces_far_from_source"] += 1
-            continue
+        pieces[rid].append((int(s), int(e)))
+    primary, extra = [], []
+    for rid, ps in pieces.items():
         m = meta[rid]
-        rows.append(seg(m["sample"], chrom, s + 1, e, m["total_cn"], m["major_cn"], m["minor_cn"], m["source"]))
-        rows[-1]["record_id"] = rid
-        seen.add(rid)
-        stats["pieces_kept"] += 1
+        _, ss, se = src[rid]
+        # primary = longest same-chromosome piece (the 2026-09 rule, unchanged)
+        best = max(ps, key=lambda iv: (iv[1] - iv[0], -iv[0]))
+        primary.append(seg(m["sample"], src[rid][0], best[0] + 1, best[1], m["total_cn"], m["major_cn"],
+                           m["minor_cn"], m["source"]))
+        primary[-1]["record_id"] = rid
+        for s, e in ps:
+            if (s, e) == best:
+                continue
+            if e < ss - window or s > se + window:
+                stats["pieces_far_from_source"] += 1
+                continue
+            extra.append(seg(m["sample"], src[rid][0], s + 1, e, m["total_cn"], m["major_cn"], m["minor_cn"],
+                             m["source"]))
+            extra[-1]["record_id"] = rid
     stats["records"] = len(meta)
-    stats["records_with_kept_piece"] = len(seen)
-    return rows, stats
+    stats["records_with_primary_piece"] = len(primary)
+    stats["extra_pieces_candidate"] = len(extra)
+    return primary, extra, stats
+
+
+def fill_only(primary_rows, extra_rows):
+    """Clip extra liftOver pieces to sequence not covered by any primary piece (or an earlier extra) in the
+    same sample/chromosome. Extras never overwrite a primary segment; longer extras are placed first."""
+    cover = defaultdict(list)
+    for r in primary_rows:
+        cover[(r["sample"], r["chromosome"])].append((r["start"], r["end"]))
+    for k in cover:
+        cover[k] = merge_intervals(cover[k])
+    out, stats = [], Counter()
+    for r in sorted(extra_rows, key=lambda r: -(r["end"] - r["start"])):
+        k = (r["sample"], r["chromosome"])
+        pos, frags = r["start"], []
+        for a, b in cover[k]:
+            if b < pos:
+                continue
+            if a > r["end"]:
+                break
+            if a > pos:
+                frags.append((pos, a - 1))
+            pos = max(pos, b + 1)
+            if pos > r["end"]:
+                break
+        if pos <= r["end"]:
+            frags.append((pos, r["end"]))
+        for s, e in frags:
+            out.append(dict(r, start=s, end=e))
+            stats["extra_fragments_added"] += 1
+            stats["extra_fill_bp"] += e - s + 1
+        if frags:
+            cover[k] = merge_intervals(cover[k] + frags)
+        else:
+            stats["extra_pieces_fully_covered"] += 1
+    return out, stats
+
+
+def merge_intervals(ivs):
+    ivs = sorted(ivs)
+    out = []
+    for s, e in ivs:
+        if out and s <= out[-1][1] + 1:
+            out[-1] = (out[-1][0], max(out[-1][1], e))
+        else:
+            out.append((s, e))
+    return out
+
+
+def normalize_only(rows, sizes):
+    """Overlap trimming of the 2026-09 preparation (sort by start, end, record; earlier piece wins)."""
+    by_key = defaultdict(list)
+    for r in rows:
+        r = dict(r, start=max(1, r["start"]), end=min(r["end"], sizes[r["chromosome"]]))
+        if r["end"] >= r["start"]:
+            by_key[(r["sample"], r["chromosome"])].append(r)
+    out, trimmed, dropped = [], 0, 0
+    for _, segs in by_key.items():
+        segs.sort(key=lambda r: (r["start"], r["end"], r.get("record_id", "")))
+        prev_end = 0
+        for r in segs:
+            if r["start"] <= prev_end:
+                if prev_end + 1 > r["end"]:
+                    dropped += 1
+                    continue
+                trimmed += prev_end + 1 - r["start"]
+                r["start"] = prev_end + 1
+            out.append(r)
+            prev_end = r["end"]
+    return out, trimmed, dropped
 
 
 def same_state(a, b):
@@ -209,8 +289,13 @@ def main():
     sizes = load_sizes(a.fai)
 
     purple = load_purple(manifest, a.purple_raw, a.purple_dir)
-    pcawg, lift_stats = load_pcawg(manifest, a.pcawg_raw_bed, a.pcawg_metadata, a.pcawg_lifted_bed, a.window)
-    rows, audit, qc = normalize_and_bridge(purple + pcawg, sizes)
+    pcawg_primary, pcawg_extra, lift_stats = load_pcawg(manifest, a.pcawg_raw_bed, a.pcawg_metadata,
+                                                        a.pcawg_lifted_bed, a.window)
+    # primary pieces first resolve their own overlaps exactly as in the 571 preparation, then extras fill holes
+    primary_rows, _, _ = normalize_only(pcawg_primary, sizes)
+    fill_rows, fill_stats = fill_only(primary_rows, pcawg_extra)
+    lift_stats.update(fill_stats)
+    rows, audit, qc = normalize_and_bridge(purple + primary_rows + fill_rows, sizes)
     missing = sorted(set(samples) - {r["sample"] for r in rows})
     if missing:
         raise SystemExit(f"samples without segments: {missing}")

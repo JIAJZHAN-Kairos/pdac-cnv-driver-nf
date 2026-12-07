@@ -18,9 +18,12 @@ A review on 2026-12-07 found two problems with the earlier 571-sample run.
 ## Inputs (`PREP_INPUTS`, `bin/prepare_cn_inputs.py`)
 
 - **PURPLE segments** (hg38) for the manifest samples.
-- **PCAWG consensus segments**, lifted over with UCSC liftOver `-multiple`. Every mapped piece is kept if it lies
-  on the source chromosome and within 5 Mb of the source segment (`--liftover_window`). Overlaps are resolved in
-  favour of the piece that starts first.
+- **PCAWG consensus segments**, lifted over with UCSC liftOver `-multiple`.
+  - Each segment keeps its longest mapped piece on the source chromosome. This is the same rule as the 571 run, and
+    overlaps between these pieces are trimmed in the same way.
+  - Other pieces on the source chromosome within 5 Mb of the source segment (`--liftover_window`) are used only to
+    fill sequence that no primary piece covers. They never overwrite a neighbouring segment's copy number.
+  - The counts go to `input_qc.json` → `pcawg_liftover` (`extra_fill_bp`, `extra_pieces_fully_covered`).
 - **Hole bridging.** Holes between segments are bridged:
   - neighbours with the same allele-specific copy number are merged;
   - otherwise the hole is split at its midpoint;
