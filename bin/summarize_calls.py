@@ -88,14 +88,15 @@ def main():
             hp = [p for p in peaks if p["subset"] == sub and p["alteration"] == alt and p["chrom"] == c
                   and p["wide_start"] <= e and p["wide_end"] >= s]
             row[f"GISTIC2_{sub}"] = ";".join(f"{p['cytoband']}|{p['wide_mb']}Mb|q={p['q']}" for p in hp) or "-"
-        for k in (f"RUBIC_{alt}", f"CRESCENT_{alt}"):
-            hh = hit(calls[k], c, s, e)
-            row[k] = ";".join(f"{(x[2] - x[1]) / 1e6:.2f}Mb" for x in hh) or "-"
+        for tool in ("RUBIC", "CRESCENT"):  # same column for AMP and DEL genes; 'expected' says which call set
+            hh = hit(calls[f"{tool}_{alt}"], c, s, e)
+            row[tool] = ";".join(f"{(x[2] - x[1]) / 1e6:.2f}Mb" for x in hh) or "-"
         sent.append(row)
     for name, rows in (("gistic_peaks.tsv", peaks), ("gistic_long_blocks.tsv", blocks), ("sentinel_loci.tsv", sent)):
         if rows:
             with open(name, "w", newline="") as h:
-                w = csv.DictWriter(h, fieldnames=list(rows[0]), delimiter="\t", lineterminator="\n")
+                fields = list(dict.fromkeys(k for r in rows for k in r))
+                w = csv.DictWriter(h, fieldnames=fields, delimiter="\t", lineterminator="\n", restval="")
                 w.writeheader()
                 w.writerows(rows)
     summary = {
