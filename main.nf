@@ -39,6 +39,46 @@ process PREP_INPUTS {
     """
 }
 
+process DIAG_SUBSETS {
+    // diagnostic GISTIC2 subsets, kept out of PREP_INPUTS so its outputs (and the cache below it) stay unchanged
+    tag "${params.prefix}"
+    container params.container_py
+    cpus 1
+    memory '4 GB'
+    publishDir "${params.outdir}/inputs", mode: 'copy'
+
+    input:
+    path seg
+    path manifest
+
+    output:
+    path "${params.prefix}.*.seg.tsv", emit: subset_segs
+    path "${params.prefix}.diag_subsets.json"
+
+    script:
+    """
+    #!/usr/bin/env python3
+    import csv, json
+    from collections import defaultdict
+    man = list(csv.DictReader(open("${manifest}"), delimiter="\t"))
+    pcawg = {r["sample_id"] for r in man if r["cn_source"] == "pcawg_lifted"}
+    rows = list(csv.reader(open("${seg}"), delimiter="\t"))
+    head, rows = rows[0], rows[1:]
+    distinct = defaultdict(set)
+    for r in rows:
+        distinct[r[0]].add(r[5])
+    flat = sorted(s for s, v in distinct.items() if len(v) < 3)
+    subsets = {"pcawg_only": pcawg, "no_flat": set(distinct) - set(flat)}
+    for name, keep in subsets.items():
+        with open("${params.prefix}." + name + ".seg.tsv", "w") as h:
+            w = csv.writer(h, delimiter="\t", lineterminator="\n")
+            w.writerow(head)
+            w.writerows(r for r in rows if r[0] in keep)
+    json.dump({"flat_samples_lt3_values": flat, "sizes": {k: len(v) for k, v in subsets.items()}},
+              open("${params.prefix}.diag_subsets.json", "w"), indent=2)
+    """
+}
+
 process FETCH_GISTIC {
     container params.container_py
     storeDir "${params.store}/gistic_2_0_23"
@@ -70,7 +110,7 @@ process GISTIC2 {
     cpus 4
     memory { 48.GB * task.attempt }
     time '24h'
-    errorStrategy { task.exitStatus in [137, 140, 143, 2147483647] ? 'retry' : 'finish' }
+    errorStrategy { task.exitStatus in [137, 140, 143, 2147483647] ? 'retry' : params.gistic_error_strategy }
     maxRetries 3
     publishDir "${params.outdir}", mode: 'copy'
 
@@ -270,7 +310,10 @@ workflow {
                        file(params.fai))
 
     def subsets = params.gistic_subsets.tokenize(',')
-    gistic_in = prep.subset_segs.flatten()
+    def diag = ['pcawg_only', 'no_flat'].intersect(subsets)
+    def subset_segs = diag ? prep.subset_segs.flatten().mix(DIAG_SUBSETS(prep.seg, file(params.manifest)).subset_segs.flatten())
+                           : prep.subset_segs.flatten()
+    gistic_in = subset_segs
         .map { f -> tuple(f.name.replace("${params.prefix}.", '').replace('.seg.tsv', ''), f) }
         .filter { s, f -> s in subsets }
     gistic = GISTIC2(gistic_in, FETCH_GISTIC().dir)

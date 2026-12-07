@@ -68,9 +68,35 @@ result <- rubic(
   seg.cna.header = TRUE, markers.header = TRUE, samples.header = FALSE,
   col.sample = 1, col.chromosome = 2, col.start = 3, col.end = 4, col.log.ratio = 6
 )
-# The 571 run zero-filled 157,524 non-finite sample x marker cells; with gap-free input this should be 0.
-nonfinite <- tryCatch(sum(!is.finite(as.matrix(result$map.loc.agr))), error = function(e) NA)
-result$estimate.parameters()
+# Same flow as the 571 paper-parity run: build the sample x marker matrix, count and zero-fill non-finite cells
+# (157,524 in the 571 run; gap-free input should give few or none), then estimate the null parameters.
+cna_matrix <- RUBIC:::extract.matrix(result$map.loc)
+bad_cells <- !is.finite(cna_matrix)
+nonfinite <- sum(bad_cells)
+if (nonfinite > 0) {
+  per_sample <- rowSums(bad_cells)
+  rn <- rownames(cna_matrix); if (is.null(rn)) rn <- seq_len(nrow(cna_matrix))
+  per_marker <- colSums(bad_cells)
+  cn <- colnames(cna_matrix); if (is.null(cn)) cn <- seq_len(ncol(cna_matrix))
+  write.table(data.frame(sample = rn, nonfinite_cells = per_sample)[per_sample > 0, ],
+              file.path(output_dir, "nonfinite_by_sample.tsv"), sep = "\t", quote = FALSE, row.names = FALSE)
+  write.table(data.frame(marker = cn, nonfinite_cells = per_marker)[per_marker > 0, ],
+              file.path(output_dir, "nonfinite_by_marker.tsv"), sep = "\t", quote = FALSE, row.names = FALSE)
+  cna_matrix[bad_cells] <- 0
+}
+map_loc_agr <- RUBIC:::sum.map.loc(result$map.loc)
+nonfinite_agr <- sum(!is.finite(map_loc_agr$LogRatio))
+if (nonfinite_agr > 0) map_loc_agr$LogRatio[!is.finite(map_loc_agr$LogRatio)] <- 0
+cat("RUBIC_NONFINITE_MATRIX_FILLED", nonfinite, "\n")
+cat("RUBIC_NONFINITE_AGGREGATE_FILLED", nonfinite_agr, "\n")
+params <- RUBIC:::estimate.parameters(
+  cna_matrix, map_loc_agr, RUBIC:::max.chrom.length(result$map.loc),
+  result$amp.level, result$del.level, result$fdr
+)
+result$cna.matrix <- cna_matrix
+result$map.loc.agr <- map_loc_agr
+result$params.p <- params$params.p
+result$params.n <- params$params.n
 result$segment()
 result$call.events()
 result$call.focal.events()
@@ -79,9 +105,9 @@ result$save.focal.losses(file.path(output_dir, "focal_deletions.tsv"))
 writeLines(capture.output(sessionInfo()), file.path(output_dir, "sessionInfo.txt"))
 summary <- data.frame(
   metric = c("samples", "markers", "focal_amplifications", "focal_deletions", "fdr", "amp_level", "del_level",
-             "nonfinite_cells_before_fill", "guard_interp1_clamped", "guard_params_zero_var", "guard_max_mode"),
+             "nonfinite_cells_filled", "nonfinite_aggregate_filled", "guard_interp1_clamped", "guard_params_zero_var", "guard_max_mode"),
   value = c(length(result$samples), nrow(result$markers), length(result$focal.p.events),
-            length(result$focal.n.events), result$fdr, result$amp.level, result$del.level, nonfinite,
+            length(result$focal.n.events), result$fdr, result$amp.level, result$del.level, nonfinite, nonfinite_agr,
             guard_hits$interp1_clamped, guard_hits$params_zero_var, guard_hits$max_mode)
 )
 write.table(summary, file.path(output_dir, "run_summary.tsv"), sep = "\t", quote = FALSE, row.names = FALSE)
