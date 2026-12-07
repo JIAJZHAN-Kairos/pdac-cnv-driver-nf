@@ -1,0 +1,286 @@
+#!/usr/bin/env nextflow
+nextflow.enable.dsl = 2
+
+/*
+ * Recurrent copy-number driver calling on the audited PDAC WGS cohort (one sample per patient):
+ * gap-free hg38 inputs -> GISTIC2 (all / purple_only / no_models) + RUBIC + CRESCENT (amp, del x 22 chr) -> summary.
+ */
+
+process PREP_INPUTS {
+    tag "${params.prefix}"
+    container params.container_py
+    cpus 2
+    memory '16 GB'
+    publishDir "${params.outdir}/inputs", mode: 'copy'
+
+    input:
+    path manifest
+    path purple_raw
+    path purple_dir
+    path pcawg_raw_bed
+    path pcawg_metadata
+    path pcawg_lifted_bed
+    path fai
+
+    output:
+    path "${params.prefix}.seg.tsv",            emit: seg
+    path "${params.prefix}.*.seg.tsv",          emit: subset_segs
+    path "${params.prefix}.integer_cn.tsv",     emit: integer_cn
+    path "${params.prefix}.samples.txt",        emit: samples
+    path "${params.prefix}.rubic_markers.tsv",  emit: markers
+    path "${params.prefix}.bridge_audit.tsv"
+    path "${params.prefix}.input_qc.json"
+
+    script:
+    """
+    prepare_cn_inputs.py --manifest ${manifest} --purple-raw ${purple_raw} --purple-dir ${purple_dir} \\
+        --pcawg-raw-bed ${pcawg_raw_bed} --pcawg-metadata ${pcawg_metadata} --pcawg-lifted-bed ${pcawg_lifted_bed} \\
+        --fai ${fai} --window ${params.liftover_window} --marker-bp ${params.marker_bp} --prefix ${params.prefix}
+    """
+}
+
+process FETCH_GISTIC {
+    container params.container_py
+    storeDir "${params.store}/gistic_2_0_23"
+    cpus 2
+    memory '4 GB'
+
+    output:
+    path "gistic", emit: dir
+
+    script:
+    """
+    wget -q -O GISTIC_2_0_23.tar.gz ${params.gistic_url}
+    mkdir -p src gistic
+    tar -xzf GISTIC_2_0_23.tar.gz -C src
+    cp "\$(find src -type f -name gp_gistic2_from_seg | head -1)" gistic/
+    cp "\$(find src -type f -name ${params.gistic_refgene} | head -1)" gistic/
+    chmod +x gistic/gp_gistic2_from_seg
+    rm -rf src GISTIC_2_0_23.tar.gz
+    cd gistic
+    echo "${params.gistic_sha256_gp}  gp_gistic2_from_seg" > expected.sha256
+    echo "${params.gistic_sha256_refgene}  ${params.gistic_refgene}" >> expected.sha256
+    sha256sum -c expected.sha256
+    """
+}
+
+process GISTIC2 {
+    tag "${subset}"
+    container params.container_gistic
+    cpus 4
+    memory { 48.GB * task.attempt }
+    time '24h'
+    errorStrategy { task.exitStatus in [137, 140, 143, 2147483647] ? 'retry' : 'finish' }
+    maxRetries 3
+    publishDir "${params.outdir}", mode: 'copy'
+
+    input:
+    tuple val(subset), path(seg)
+    path gistic
+
+    output:
+    path "gistic2_${subset}", emit: dir
+
+    script:
+    """
+    mkdir -p gistic2_${subset}
+    export LD_LIBRARY_PATH=/usr/local/MATLAB/MATLAB_Compiler_Runtime/v83/runtime/glnxa64:/usr/local/MATLAB/MATLAB_Compiler_Runtime/v83/bin/glnxa64:/usr/local/MATLAB/MATLAB_Compiler_Runtime/v83/sys/os/glnxa64:\${LD_LIBRARY_PATH:-}
+    export XAPPLRESDIR=/usr/local/MATLAB/MATLAB_Compiler_Runtime/v83/X11/app-defaults
+    export MCR_CACHE_ROOT=\$PWD/mcr_cache
+    ${gistic}/gp_gistic2_from_seg -b gistic2_${subset} -seg ${seg} -refgene ${gistic}/${params.gistic_refgene} ${params.gistic_args}
+    test -s gistic2_${subset}/all_lesions.conf_90.txt
+    sha256sum ${seg} ${gistic}/gp_gistic2_from_seg ${gistic}/${params.gistic_refgene} > gistic2_${subset}/inputs.sha256
+    echo "${params.gistic_args}" > gistic2_${subset}/gistic_args.txt
+    """
+}
+
+process FETCH_RUBIC {
+    container params.container_r
+    storeDir "${params.store}/rubic_${params.rubic_commit.take(7)}"
+    cpus 2
+    memory '8 GB'
+
+    output:
+    path "Rlib", emit: lib
+
+    script:
+    """
+    mkdir -p Rlib src
+    Rscript -e 'download.file("https://github.com/NKI-CCB/RUBIC/archive/${params.rubic_commit}.tar.gz", "rubic.tar.gz", mode = "wb")'
+    tar -xzf rubic.tar.gz -C src --strip-components 1
+    R CMD INSTALL --no-docs --no-html --library=Rlib src
+    Rscript -e '.libPaths(c("Rlib", .libPaths())); library(RUBIC); cat(as.character(packageVersion("RUBIC")), "\\n")'
+    """
+}
+
+process RUBIC {
+    container params.container_r
+    cpus 2
+    memory { 96.GB * task.attempt }
+    time '36h'
+    errorStrategy { task.exitStatus in [137, 140, 143, 2147483647] ? 'retry' : 'finish' }
+    maxRetries 2
+    publishDir "${params.outdir}", mode: 'copy'
+
+    input:
+    path seg
+    path markers
+    path samples
+    path genes
+    path rlib
+
+    output:
+    path "rubic", emit: dir
+
+    script:
+    """
+    run_rubic.R ${seg} ${markers} ${samples} ${genes} rubic ${rlib}
+    """
+}
+
+process FETCH_CRESCENT {
+    container params.container_py
+    storeDir "${params.store}/crescent_${params.crescent_commit.take(7)}"
+    cpus 2
+    memory '4 GB'
+
+    output:
+    path "CRESCENT", emit: dir
+
+    script:
+    """
+    wget -q -O crescent.tar.gz https://github.com/BioThinkLab/CRESCENT/archive/${params.crescent_commit}.tar.gz
+    mkdir CRESCENT
+    tar -xzf crescent.tar.gz -C CRESCENT --strip-components 1
+    test -s CRESCENT/Main_pack/Model/model_amp.pth
+    test -s CRESCENT/Main_pack/Model/model_del.pth
+    """
+}
+
+process CRESCENT_PREP {
+    tag "${mode}"
+    container params.container_crescent
+    cpus 8
+    memory '64 GB'
+    time '12h'
+    errorStrategy { task.exitStatus in [137, 140, 143, 2147483647] ? 'retry' : 'finish' }
+    maxRetries 2
+
+    input:
+    tuple val(mode), path(integer_cn)
+    path crescent
+
+    output:
+    tuple val(mode), path("bins/cnv_chr*.txt"), emit: bins
+
+    script:
+    """
+    cp -rL ${crescent} work_crescent
+    mkdir -p work_crescent/Main_pack/Data/input/${params.project}
+    cp ${integer_cn} work_crescent/Main_pack/Data/input/${params.project}/
+    crescent_step.py prep ${mode} work_crescent ${params.project}
+    mkdir -p bins
+    cp work_crescent/Main_pack/run/bin_with_case_${mode}/${params.project}/cnv_chr*.txt bins/
+    """
+}
+
+process CRESCENT_CHROM {
+    tag "${mode} chr${chrom}"
+    container params.container_crescent
+    cpus 16
+    memory { 64.GB * task.attempt }
+    time '24h'
+    errorStrategy { task.exitStatus in [137, 140, 143, 2147483647] ? 'retry' : 'finish' }
+    maxRetries 4
+
+    input:
+    tuple val(mode), val(chrom), path(bin)
+    path crescent
+
+    output:
+    tuple val(mode), path("annotated/cnv_chr${chrom}.txt"), emit: annotated
+
+    script:
+    """
+    export CRESCENT_NUM_WORKERS=${task.cpus}
+    export OMP_NUM_THREADS=${task.cpus}
+    export MPLBACKEND=Agg
+    cp -rL ${crescent} work_crescent
+    mkdir -p work_crescent/Main_pack/run/bin_with_case_${mode}/${params.project}
+    cp ${bin} work_crescent/Main_pack/run/bin_with_case_${mode}/${params.project}/
+    crescent_step.py chrom ${mode} work_crescent ${params.project} ${chrom} annotated
+    """
+}
+
+process CRESCENT_FINAL {
+    tag "${mode}"
+    container params.container_crescent
+    cpus 4
+    memory '32 GB'
+    publishDir "${params.outdir}/crescent", mode: 'copy'
+
+    input:
+    tuple val(mode), path(annotated, stageAs: 'annotated/*')
+    path crescent
+
+    output:
+    path "${mode}", emit: dir
+
+    script:
+    """
+    cp -rL ${crescent} work_crescent
+    crescent_step.py final ${mode} work_crescent ${params.project} annotated ${mode}
+    mkdir -p ${mode}/annotated_bins && cp annotated/cnv_chr*.txt ${mode}/annotated_bins/
+    """
+}
+
+process SUMMARIZE {
+    container params.container_py
+    cpus 2
+    memory '8 GB'
+    publishDir "${params.outdir}/summary", mode: 'copy'
+
+    input:
+    path gistic_dirs
+    path rubic
+    path crescent_dirs, stageAs: 'crescent/*'
+
+    output:
+    path "*.tsv"
+    path "summary.json"
+
+    script:
+    """
+    mkdir -p crescent_all
+    cp crescent/*/*_om_*.tsv crescent_all/
+    summarize_calls.py ${gistic_dirs.collect { it.toString() }.join(',')} ${rubic} crescent_all
+    """
+}
+
+workflow {
+    def req = ['manifest', 'purple_raw', 'purple_dir', 'pcawg_raw_bed', 'pcawg_metadata', 'pcawg_lifted_bed',
+               'fai', 'rubic_genes', 'outdir', 'store']
+    req.each { if (!params[it]) error "--${it} is required" }
+
+    prep = PREP_INPUTS(file(params.manifest), file(params.purple_raw), file(params.purple_dir, type: 'dir'),
+                       file(params.pcawg_raw_bed), file(params.pcawg_metadata), file(params.pcawg_lifted_bed),
+                       file(params.fai))
+
+    def subsets = params.gistic_subsets.tokenize(',')
+    gistic_in = prep.subset_segs.flatten()
+        .map { f -> tuple(f.name.replace("${params.prefix}.", '').replace('.seg.tsv', ''), f) }
+        .filter { s, f -> s in subsets }
+    gistic = GISTIC2(gistic_in, FETCH_GISTIC().dir)
+
+    rubic = RUBIC(prep.seg, prep.markers, prep.samples, file(params.rubic_genes), FETCH_RUBIC().lib)
+
+    crescent_src = FETCH_CRESCENT().dir
+    modes = Channel.of('amp', 'del').combine(prep.integer_cn)
+    bins = CRESCENT_PREP(modes, crescent_src).bins
+        .transpose()
+        .map { mode, f -> tuple(mode, (f.name =~ /cnv_chr(\d+)\.txt/)[0][1] as int, f) }
+    annotated = CRESCENT_CHROM(bins, crescent_src).annotated.groupTuple(size: 22)
+    crescent = CRESCENT_FINAL(annotated, crescent_src).dir
+
+    SUMMARIZE(gistic.dir.collect(), rubic.dir, crescent.collect())
+}

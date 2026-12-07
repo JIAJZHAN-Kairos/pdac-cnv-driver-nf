@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Collect GISTIC2 / RUBIC / CRESCENT calls and check sentinel PDAC loci and GISTIC2 marker collapse.
+
+usage: summarize_calls.py GISTIC_DIR[,GISTIC_DIR...] RUBIC_DIR CRESCENT_DIR
+GISTIC dirs are named gistic2_<subset>. Writes gistic_peaks.tsv, sentinel_loci.tsv, gistic_long_blocks.tsv,
+summary.json.
+"""
+import csv
+import json
+import re
+import sys
+from pathlib import Path
+
+GENES = {  # hg38, GENCODE v38
+    "CDKN2A": (9, 21967752, 21995301, "DEL"), "MTAP": (9, 21802636, 21941115, "DEL"),
+    "SMAD4": (18, 51028394, 51085045, "DEL"), "ARID1A": (1, 26693236, 26782104, "DEL"),
+    "MAP2K4": (17, 11924141, 12047147, "DEL"), "TP53": (17, 7661779, 7687538, "DEL"),
+    "KRAS": (12, 25205246, 25250929, "AMP"), "MYC": (8, 127735434, 127742951, "AMP"),
+    "GATA6": (18, 22169589, 22202528, "AMP"), "ERBB2": (17, 39687914, 39730426, "AMP"),
+    "AKT2": (19, 40230317, 40285536, "AMP"), "CCND1": (11, 69641156, 69654474, "AMP"),
+    "TERT": (5, 1253167, 1295068, "AMP"),
+}
+# hg38 centromere + flanking heterochromatin, where long GISTIC blocks are expected (approximate)
+HETERO = {1: (121.7e6, 143.2e6), 9: (38.0e6, 68.3e6), 16: (36.3e6, 46.4e6), 15: (0, 21.0e6), 13: (0, 18.0e6),
+          14: (0, 18.2e6), 21: (0, 12.9e6), 22: (0, 15.1e6)}
+
+
+def parse_gistic(d):
+    rows = []
+    path = Path(d) / "all_lesions.conf_90.txt"
+    with open(path) as h:
+        for r in csv.DictReader(h, delimiter="\t"):
+            name = r["Unique Name"].strip()
+            if "CN values" in name:
+                continue
+            m = re.match(r"chr(\d+):(\d+)-(\d+)", r["Wide Peak Limits"].strip())
+            p = re.match(r"chr(\d+):(\d+)-(\d+)", r["Peak Limits"].strip())
+            rows.append({"subset": Path(d).name.replace("gistic2_", ""), "peak": name,
+                         "alteration": "AMP" if name.startswith("Amp") else "DEL",
+                         "cytoband": r["Descriptor"].strip(), "chrom": int(m[1]), "wide_start": int(m[2]),
+                         "wide_end": int(m[3]), "wide_mb": round((int(m[3]) - int(m[2])) / 1e6, 3),
+                         "peak_start": int(p[2]), "peak_end": int(p[3]),
+                         "q": r["q values"].strip(), "residual_q": r["Residual q values after removing segments shared with higher peaks"].strip()})
+    return rows
+
+
+def long_blocks(d, min_mb=5):
+    out = []
+    with open(Path(d) / "scores.gistic") as h:
+        for r in csv.DictReader(h, delimiter="\t"):
+            c, s, e = int(r["Chromosome"]), int(r["Start"]), int(r["End"])
+            if e - s < min_mb * 1e6:
+                continue
+            het = HETERO.get(c)
+            inside = het is not None and s >= het[0] - 2e6 and e <= het[1] + 2e6
+            out.append({"subset": Path(d).name.replace("gistic2_", ""), "type": r["Type"], "chrom": c, "start": s,
+                        "end": e, "mb": round((e - s) / 1e6, 2), "within_heterochromatin": inside})
+    return out
+
+
+def regions(path, chrom_col, start_col, end_col):
+    out = []
+    with open(path) as h:
+        for r in csv.DictReader(h, delimiter="\t"):
+            out.append((int(str(r[chrom_col]).replace("chr", "")), int(float(r[start_col])), int(float(r[end_col]))))
+    return out
+
+
+def hit(regs, c, s, e):
+    return [x for x in regs if x[0] == c and x[1] <= e and x[2] >= s]
+
+
+def main():
+    gdirs = sys.argv[1].split(",")
+    rubic, crescent = Path(sys.argv[2]), Path(sys.argv[3])
+    peaks = [p for d in gdirs for p in parse_gistic(d)]
+    blocks = [b for d in gdirs for b in long_blocks(d)]
+    calls = {"RUBIC_AMP": regions(rubic / "focal_amplifications.tsv", "Chromosome", "Start", "End"),
+             "RUBIC_DEL": regions(rubic / "focal_deletions.tsv", "Chromosome", "Start", "End")}
+    for mode in ("amp", "del"):
+        f = next(crescent.glob(f"*_om_{mode}.tsv"))
+        calls[f"CRESCENT_{mode.upper()}"] = regions(f, "Chromosome", "Start", "End")
+    sent = []
+    for g, (c, s, e, alt) in GENES.items():
+        row = {"gene": g, "expected": alt}
+        for d in gdirs:
+            sub = Path(d).name.replace("gistic2_", "")
+            hp = [p for p in peaks if p["subset"] == sub and p["alteration"] == alt and p["chrom"] == c
+                  and p["wide_start"] <= e and p["wide_end"] >= s]
+            row[f"GISTIC2_{sub}"] = ";".join(f"{p['cytoband']}|{p['wide_mb']}Mb|q={p['q']}" for p in hp) or "-"
+        for k in (f"RUBIC_{alt}", f"CRESCENT_{alt}"):
+            hh = hit(calls[k], c, s, e)
+            row[k] = ";".join(f"{(x[2] - x[1]) / 1e6:.2f}Mb" for x in hh) or "-"
+        sent.append(row)
+    for name, rows in (("gistic_peaks.tsv", peaks), ("gistic_long_blocks.tsv", blocks), ("sentinel_loci.tsv", sent)):
+        if rows:
+            with open(name, "w", newline="") as h:
+                w = csv.DictWriter(h, fieldnames=list(rows[0]), delimiter="\t", lineterminator="\n")
+                w.writeheader()
+                w.writerows(rows)
+    summary = {
+        "gistic_peaks_by_subset": {Path(d).name: {"AMP": sum(p["alteration"] == "AMP" for p in peaks if p["subset"] == Path(d).name.replace("gistic2_", "")),
+                                                  "DEL": sum(p["alteration"] == "DEL" for p in peaks if p["subset"] == Path(d).name.replace("gistic2_", ""))} for d in gdirs},
+        "gistic_long_blocks_outside_heterochromatin": [b for b in blocks if not b["within_heterochromatin"]],
+        "rubic": {k: len(v) for k, v in calls.items() if k.startswith("RUBIC")},
+        "crescent": {k: len(v) for k, v in calls.items() if k.startswith("CRESCENT")},
+        "cdkn2a": next(r for r in sent if r["gene"] == "CDKN2A"),
+    }
+    Path("summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    main()
