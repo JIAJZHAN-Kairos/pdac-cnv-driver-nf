@@ -105,7 +105,7 @@ def load_pcawg(manifest, raw_bed, metadata_path, lifted_bed, window):
         primary.append(seg(m["sample"], src[rid][0], best[0] + 1, best[1], m["total_cn"], m["major_cn"],
                            m["minor_cn"], m["source"]))
         primary[-1]["record_id"] = rid
-        # recorded, not filtered: the 535 run had 80 such pieces (58.5 Mb), all in 9q12 heterochromatin
+        # recorded, not filtered: the 535 run had 80 such pieces (58.5 Mb; 71 chr9, 7 chr1, 2 chr10)
         if best[1] < ss - window or best[0] > se + window:
             stats["primary_pieces_far_from_source"] += 1
             stats["primary_far_bp"] += best[1] - best[0]

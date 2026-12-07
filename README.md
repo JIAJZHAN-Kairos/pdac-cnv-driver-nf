@@ -67,4 +67,5 @@ Launched with `Result/cnv_driver_535_20261207/scripts/launch.py <name> <sha>` (S
   deletions under 10 kb.
 - **PCAWG liftover QC.** `input_qc.json` → `pcawg_liftover` now records overlap trimming between primary pieces
   (852 Mb, 324 records in the 535 run, almost all in 1q12/9q12 heterochromatin) and primary pieces more than
-  `--liftover_window` from their source (80 pieces, all 9q12). Both are recorded, not filtered.
+  `--liftover_window` from their source (80 pieces, 58.5 Mb: 71 on chr9, 7 on chr1, 2 on chr10). Both are
+  recorded, not filtered; the segments are identical to those the 535 run used.
