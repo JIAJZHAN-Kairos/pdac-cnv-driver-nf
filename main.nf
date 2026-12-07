@@ -87,9 +87,11 @@ process GISTIC2 {
     export LD_LIBRARY_PATH=/usr/local/MATLAB/MATLAB_Compiler_Runtime/v83/runtime/glnxa64:/usr/local/MATLAB/MATLAB_Compiler_Runtime/v83/bin/glnxa64:/usr/local/MATLAB/MATLAB_Compiler_Runtime/v83/sys/os/glnxa64:\${LD_LIBRARY_PATH:-}
     export XAPPLRESDIR=/usr/local/MATLAB/MATLAB_Compiler_Runtime/v83/X11/app-defaults
     export MCR_CACHE_ROOT=\$PWD/mcr_cache
-    ${gistic}/gp_gistic2_from_seg -b gistic2_${subset} -seg ${seg} -refgene ${gistic}/${params.gistic_refgene} ${params.gistic_args}
+    # files restaged from storeDir lose the execute bit
+    cp ${gistic}/gp_gistic2_from_seg ./gp_gistic2_from_seg && chmod +x ./gp_gistic2_from_seg
+    ./gp_gistic2_from_seg -b gistic2_${subset} -seg ${seg} -refgene ${gistic}/${params.gistic_refgene} ${params.gistic_args}
     test -s gistic2_${subset}/all_lesions.conf_90.txt
-    sha256sum ${seg} ${gistic}/gp_gistic2_from_seg ${gistic}/${params.gistic_refgene} > gistic2_${subset}/inputs.sha256
+    sha256sum ${seg} ./gp_gistic2_from_seg ${gistic}/${params.gistic_refgene} > gistic2_${subset}/inputs.sha256
     echo "${params.gistic_args}" > gistic2_${subset}/gistic_args.txt
     """
 }
@@ -187,6 +189,7 @@ process CRESCENT_PREP {
 process CRESCENT_CHROM {
     tag "${mode} chr${chrom}"
     container params.container_crescent
+    containerOptions '--shm-size 16g'   // DataLoader workers share tensors via /dev/shm (Docker default 64 MB)
     cpus 16
     memory { 64.GB * task.attempt }
     time '24h'
