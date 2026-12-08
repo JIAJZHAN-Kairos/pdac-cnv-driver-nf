@@ -81,7 +81,7 @@ for (alt in c("AMP", "DEL")) {
   calls <- rbind(calls, x, fill = TRUE)
 }
 calls[, length_bp := end - start]
-stopifnot(all(calls$chrom %between% c(1L, 22L)), all(calls$start < calls$end))
+stopifnot(all(calls$chrom %between% c(1L, 23L)), all(calls$start < calls$end))  # 23 = chrX
 
 overlap_genes <- function(stratum) {
   x <- copy(calls)

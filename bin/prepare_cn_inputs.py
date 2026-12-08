@@ -11,6 +11,14 @@ Differences from the 2026-09 571-sample preparation (Result/cnv_driver/workflow/
      across any position missing in one sample).
   3. NumMarkers = ceil(length / 1 kb) for every source (PURPLE depth windows are 1 kb), so GISTIC2's
      segment-joining rule treats PURPLE and PCAWG segments alike.
+  4. (2026-12-08) chrX is included as chromosome 23, sex-aware: for male samples (manifest column `sex`) the expected
+     chrX copy number is ploidy / 2, so Seg.CN = log2(CN / (ploidy / 2)) and the CRESCENT integer CN is doubled.
+  5. (2026-12-08, --mask) regions in the mask (centromeres, satellite heterochromatin, acrocentric stalks, chrX PAR)
+     are removed from every sample. Each chromosome is split into the unmasked blocks between them; bridging and
+     end extension happen inside a block, never across a masked region. A block with no segment in a sample takes
+     the copy number of the nearest segment on the same chromosome (fill_empty_block; audited).
+  6. (2026-12-08, --min-seg-bp) segments shorter than 1 kb after clipping are dropped before bridging; their
+     sequence goes to the neighbours like any other hole.
 Everything that changes is written to bridge_audit.tsv and input_qc.json.
 """
 import argparse
@@ -22,10 +30,15 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 
+CHROMS = range(1, 24)  # 23 = chrX
+
+
 def chrom_number(value):
     token = str(value)
     token = token[3:] if token.startswith("chr") else token
-    return int(token) if token.isdigit() and 1 <= int(token) <= 22 else None
+    if token.upper() == "X":
+        return 23
+    return int(token) if token.isdigit() and 1 <= int(token) <= 23 else None
 
 
 def read_tsv(path):
@@ -47,7 +60,7 @@ def load_sizes(fai):
         c = chrom_number(f[0])
         if c is not None:
             sizes[c] = int(f[1])
-    assert set(sizes) == set(range(1, 23)), "fai must contain chr1-22"
+    assert set(sizes) == set(CHROMS), "fai must contain chr1-22 and chrX"
     return sizes
 
 
@@ -56,14 +69,15 @@ def seg(sample, chrom, start, end, total, major, minor, source):
             "total_cn": float(total), "major_cn": float(major), "minor_cn": float(minor), "source": source}
 
 
-def load_purple(manifest, purple_raw, purple_dir):
+def load_purple(manifest, purple_raws, purple_dir):
     want_raw = {r["sample_id"]: r for r in manifest if r["cn_source"] == "purple_raw"}
     rows = []
-    with open(purple_raw, newline="") as handle:
-        for r in csv.DictReader(handle, delimiter="\t"):
-            if r["sample"] in want_raw:
-                rows.append(seg(r["sample"], int(r["chromosome"]), r["start"], r["end"], r["total_cn"],
-                                r["major_cn"], r["minor_cn"], want_raw[r["sample"]]["source_cohort"]))
+    for purple_raw in purple_raws:
+        with open(purple_raw, newline="") as handle:
+            for r in csv.DictReader(handle, delimiter="\t"):
+                if r["sample"] in want_raw:
+                    rows.append(seg(r["sample"], chrom_number(r["chromosome"]), r["start"], r["end"], r["total_cn"],
+                                    r["major_cn"], r["minor_cn"], want_raw[r["sample"]]["source_cohort"]))
     for m in manifest:
         if m["cn_source"] != "purple_file":
             continue
@@ -77,16 +91,21 @@ def load_purple(manifest, purple_raw, purple_dir):
     return rows
 
 
-def load_pcawg(manifest, raw_bed, metadata_path, lifted_bed, window):
+def lines(paths):
+    for path in paths:
+        yield from open(path)
+
+
+def load_pcawg(manifest, raw_beds, metadata_paths, lifted_beds, window):
     want = {r["sample_id"] for r in manifest if r["cn_source"] == "pcawg_lifted"}
-    meta = {r["record_id"]: r for r in read_tsv(metadata_path) if r["sample"] in want}
+    meta = {r["record_id"]: r for path in metadata_paths for r in read_tsv(path) if r["sample"] in want}
     src = {}
-    for line in open(raw_bed):
+    for line in lines(raw_beds):
         c, s, e, rid = line.rstrip("\n").split("\t")[:4]
         if rid in meta:
             src[rid] = (chrom_number(c), int(s), int(e))
     pieces, stats = defaultdict(list), Counter()
-    for line in open(lifted_bed):
+    for line in lines(lifted_beds):
         c, s, e, rid = line.rstrip("\n").split("\t")[:4]
         if rid not in meta:
             continue
@@ -198,7 +217,63 @@ def same_state(a, b):
     return all(abs(a[k] - b[k]) < 1e-6 for k in ("total_cn", "major_cn", "minor_cn"))
 
 
-def normalize_and_bridge(rows, sizes):
+def load_blocks(mask_path, sizes):
+    """Unmasked blocks per chromosome: [(start, end), ...] (1-based, inclusive)."""
+    masked = defaultdict(list)
+    if mask_path:
+        for r in read_tsv(mask_path):
+            c = chrom_number(r["chromosome"])
+            if c is not None:
+                masked[c].append((max(1, int(r["start"])), min(sizes[c], int(r["end"]))))
+    blocks = {}
+    for c in CHROMS:
+        pos, out = 1, []
+        for s, e in merge_intervals(masked[c]):
+            if s > pos:
+                out.append((pos, s - 1))
+            pos = max(pos, e + 1)
+        if pos <= sizes[c]:
+            out.append((pos, sizes[c]))
+        blocks[c] = out
+    return blocks
+
+
+def bridge_block(segs, bs, be, sample, chrom, audit, qc):
+    """Bridge holes inside one unmasked block and extend the first/last segment to the block ends."""
+    merged = [segs[0]]
+    for r in segs[1:]:
+        a = merged[-1]
+        gap = r["start"] - a["end"] - 1
+        if gap > 0:
+            kind = "merge_same_cn" if same_state(a, r) else "split_midpoint"
+            audit.append({"sample": sample, "chromosome": chrom, "gap_start": a["end"] + 1,
+                          "gap_end": r["start"] - 1, "gap_bp": gap, "kind": kind, "source": r["source"]})
+            qc[f"internal_{kind}"] += 1
+            qc["internal_bridged_bp"] += gap
+            if kind == "merge_same_cn":
+                a["end"] = r["end"]
+                continue
+            mid = a["end"] + gap // 2
+            a["end"] = mid
+            r["start"] = mid + 1
+        elif same_state(a, r):                      # adjacent identical states: coalesce
+            a["end"] = r["end"]
+            continue
+        merged.append(r)
+    if merged[0]["start"] > bs:
+        audit.append({"sample": sample, "chromosome": chrom, "gap_start": bs, "gap_end": merged[0]["start"] - 1,
+                      "gap_bp": merged[0]["start"] - bs, "kind": "extend_block_start", "source": merged[0]["source"]})
+        qc["block_start_extended_bp"] += merged[0]["start"] - bs
+        merged[0]["start"] = bs
+    if merged[-1]["end"] < be:
+        audit.append({"sample": sample, "chromosome": chrom, "gap_start": merged[-1]["end"] + 1, "gap_end": be,
+                      "gap_bp": be - merged[-1]["end"], "kind": "extend_block_end", "source": merged[-1]["source"]})
+        qc["block_end_extended_bp"] += be - merged[-1]["end"]
+        merged[-1]["end"] = be
+    return merged
+
+
+def normalize_and_bridge(rows, sizes, blocks, min_seg_bp):
     by_key = defaultdict(list)
     for r in rows:
         r["start"] = max(1, r["start"])
@@ -218,67 +293,59 @@ def normalize_and_bridge(rows, sizes):
                 r = dict(r, start=prev_end + 1)
             clean.append(dict(r))
             prev_end = r["end"]
-        merged = [clean[0]]
-        for r in clean[1:]:
-            a = merged[-1]
-            gap = r["start"] - a["end"] - 1
-            if gap > 0:
-                kind = "merge_same_cn" if same_state(a, r) else "split_midpoint"
-                audit.append({"sample": sample, "chromosome": chrom, "gap_start": a["end"] + 1,
-                              "gap_end": r["start"] - 1, "gap_bp": gap, "kind": kind, "source": r["source"]})
-                qc[f"internal_{kind}"] += 1
-                qc["internal_bridged_bp"] += gap
-                if kind == "merge_same_cn":
-                    a["end"] = r["end"]
+        per_block = []
+        for bs, be in blocks[chrom]:                     # clip to unmasked blocks, then drop < min_seg_bp
+            inside = []
+            for r in clean:
+                if r["end"] < bs or r["start"] > be:
                     continue
-                mid = a["end"] + gap // 2
-                a["end"] = mid
-                r["start"] = mid + 1
-            elif same_state(a, r):                      # adjacent identical states: coalesce
-                a["end"] = r["end"]
+                s, e = max(r["start"], bs), min(r["end"], be)
+                if e - s + 1 < min_seg_bp:
+                    qc["short_segments_dropped"] += 1
+                    qc["short_segment_bp_dropped"] += e - s + 1
+                    continue
+                inside.append(dict(r, start=s, end=e))
+            per_block.append((bs, be, inside))
+        for i, (bs, be, inside) in enumerate(per_block):
+            if inside:
+                final.extend(bridge_block(inside, bs, be, sample, chrom, audit, qc))
                 continue
-            merged.append(r)
-        if merged[0]["start"] > 1:
-            audit.append({"sample": sample, "chromosome": chrom, "gap_start": 1, "gap_end": merged[0]["start"] - 1,
-                          "gap_bp": merged[0]["start"] - 1, "kind": "extend_pter", "source": merged[0]["source"]})
-            qc["pter_extended_bp"] += merged[0]["start"] - 1
-            merged[0]["start"] = 1
-        if merged[-1]["end"] < sizes[chrom]:
-            audit.append({"sample": sample, "chromosome": chrom, "gap_start": merged[-1]["end"] + 1,
-                          "gap_end": sizes[chrom], "gap_bp": sizes[chrom] - merged[-1]["end"],
-                          "kind": "extend_qter", "source": merged[-1]["source"]})
-            qc["qter_extended_bp"] += sizes[chrom] - merged[-1]["end"]
-            merged[-1]["end"] = sizes[chrom]
-        final.extend(merged)
+            # no segment in this block: nearest segment on the same chromosome
+            near = [r for r in clean if r["end"] - r["start"] + 1 >= min_seg_bp] or clean
+            src = min(near, key=lambda r: max(r["start"] - be, bs - r["end"], 0))
+            audit.append({"sample": sample, "chromosome": chrom, "gap_start": bs, "gap_end": be,
+                          "gap_bp": be - bs + 1, "kind": "fill_empty_block", "source": src["source"]})
+            qc["fill_empty_block"] += 1
+            qc["fill_empty_block_bp"] += be - bs + 1
+            final.append(dict(src, start=bs, end=be))
     return final, audit, qc
 
 
-def check_complete(rows, samples, sizes):
-    cover = defaultdict(int)
-    last = {}
-    bad = []
+def check_complete(rows, samples, blocks):
+    by_key = defaultdict(list)
     for r in rows:
-        k = (r["sample"], r["chromosome"])
-        expect = last.get(k, 0) + 1
-        if r["start"] != expect:
-            bad.append((k, expect, r["start"]))
-        last[k] = r["end"]
-        cover[k] += r["end"] - r["start"] + 1
+        by_key[(r["sample"], r["chromosome"])].append((r["start"], r["end"]))
+    bad = []
     for s in samples:
-        for c in range(1, 23):
-            if cover.get((s, c), 0) != sizes[c]:
-                bad.append(((s, c), "coverage", cover.get((s, c), 0)))
+        for c in CHROMS:
+            got = by_key.get((s, c), [])
+            # union equals the blocks and lengths add up (so no overlaps)
+            if merge_intervals(got) != blocks[c] or sum(e - b + 1 for b, e in got) != sum(
+                    e - b + 1 for b, e in blocks[c]):
+                bad.append(((s, c), len(got)))
     return bad
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--manifest", required=True)
-    p.add_argument("--purple-raw", required=True)
+    p.add_argument("--purple-raw", required=True, nargs="+")
     p.add_argument("--purple-dir", required=True)
-    p.add_argument("--pcawg-raw-bed", required=True)
-    p.add_argument("--pcawg-metadata", required=True)
-    p.add_argument("--pcawg-lifted-bed", required=True)
+    p.add_argument("--pcawg-raw-bed", required=True, nargs="+")
+    p.add_argument("--pcawg-metadata", required=True, nargs="+")
+    p.add_argument("--pcawg-lifted-bed", required=True, nargs="+")
+    p.add_argument("--mask", default=None, help="regions removed from every sample: chromosome, start, end (1-based)")
+    p.add_argument("--min-seg-bp", type=int, default=1000)
     p.add_argument("--fai", required=True)
     p.add_argument("--window", type=int, default=5_000_000)
     p.add_argument("--marker-bp", type=int, default=1000)
@@ -291,7 +358,13 @@ def main():
     assert len(samples) == len(set(samples)), "duplicate sample ids"
     assert len({r["patient_id"] for r in manifest}) == len(samples), "more than one sample per patient"
     ploidy = {r["sample_id"]: float(r["ploidy"]) for r in manifest}
+    assert all(r.get("sex") in ("male", "female") for r in manifest), "manifest needs sex = male/female"
+    male = {r["sample_id"] for r in manifest if r["sex"] == "male"}
     sizes = load_sizes(a.fai)
+    blocks = load_blocks(a.mask, sizes)
+
+    def expected(sample, chrom):          # copy number of an unaltered region
+        return ploidy[sample] / 2 if chrom == 23 and sample in male else ploidy[sample]
 
     purple = load_purple(manifest, a.purple_raw, a.purple_dir)
     pcawg_primary, pcawg_extra, lift_stats = load_pcawg(manifest, a.pcawg_raw_bed, a.pcawg_metadata,
@@ -302,11 +375,11 @@ def main():
     lift_stats["primary_overlap_dropped_records"] = dropped
     fill_rows, fill_stats = fill_only(primary_rows, pcawg_extra)
     lift_stats.update(fill_stats)
-    rows, audit, qc = normalize_and_bridge(purple + primary_rows + fill_rows, sizes)
+    rows, audit, qc = normalize_and_bridge(purple + primary_rows + fill_rows, sizes, blocks, a.min_seg_bp)
     missing = sorted(set(samples) - {r["sample"] for r in rows})
     if missing:
         raise SystemExit(f"samples without segments: {missing}")
-    bad = check_complete(rows, samples, sizes)
+    bad = check_complete(rows, samples, blocks)
     if bad:
         raise SystemExit(f"incomplete coverage after bridging: {bad[:10]}")
 
@@ -315,9 +388,11 @@ def main():
         length = r["end"] - r["start"] + 1
         seg_rows.append({"Sample": r["sample"], "Chromosome": r["chromosome"], "Start": r["start"], "End": r["end"],
                          "NumMarkers": max(1, math.ceil(length / a.marker_bp)),
-                         "Seg.CN": f"{math.log2(max(r['total_cn'], 0.01) / ploidy[r['sample']]):.12g}"})
+                         "Seg.CN": f"{math.log2(max(r['total_cn'], 0.01) / expected(r['sample'], r['chromosome'])):.12g}"})
         major = max(0, int(math.floor(r["major_cn"] + 0.5)))
         minor = max(0, int(math.floor(r["minor_cn"] + 0.5)))
+        if r["chromosome"] == 23 and r["sample"] in male:   # one X is the normal state: scale to the autosomal level
+            major, minor = 2 * major, 2 * minor
         cres_rows.append({"GDC_Aliquot": r["sample"], "Chromosome": f"chr{r['chromosome']}", "Start": r["start"],
                           "End": r["end"], "Copy_Number": major + minor, "Major_Copy_Number": major,
                           "Minor_Copy_Number": minor})
@@ -339,8 +414,10 @@ def main():
     n = 0
     with open(f"{pre}.rubic_markers.tsv", "w") as h:
         h.write("Name\tChromosome\tPosition\n")
-        for c in range(1, 23):
+        for c in CHROMS:
             for pos in range(a.rubic_marker_spacing // 2, sizes[c] + 1, a.rubic_marker_spacing):
+                if not any(bs <= pos <= be for bs, be in blocks[c]):
+                    continue
                 n += 1
                 h.write(f"M{n:07d}\t{c}\t{pos}\n")
     # sentinel: CDKN2A (hg38 chr9:21,967,752-21,995,301) deep deletions, per source
@@ -370,8 +447,14 @@ def main():
         "gistic_subsets": {k: len(v) for k, v in subsets.items()},
         "rubic_markers": n,
         "marker_bp_for_NumMarkers": a.marker_bp,
-        "log_ratio": "log2(max(total_cn,0.01)/ploidy)",
-        "coverage_check": "every sample covers every base of chr1-22: PASS",
+        "log_ratio": "log2(max(total_cn,0.01)/expected); expected = ploidy, or ploidy/2 for chrX (23) of male samples",
+        "sex": dict(Counter(r["sex"] for r in manifest)),
+        "chromosomes": "1-22 and X (written as 23)",
+        "mask_file": a.mask, "mask_bp_per_sample": sum(sizes.values()) - sum(e - s + 1 for c in CHROMS for s, e in blocks[c]),
+        "unmasked_blocks": sum(len(blocks[c]) for c in CHROMS),
+        "min_seg_bp": a.min_seg_bp,
+        "fill_empty_block_by_kind": dict(Counter(f"chr{x['chromosome']}" for x in audit if x["kind"] == "fill_empty_block")),
+        "coverage_check": "every sample covers every unmasked base of chr1-22 and chrX: PASS",
     }
     Path(f"{pre}.input_qc.json").write_text(json.dumps(out, indent=2) + "\n")
     print(json.dumps(out, indent=2))

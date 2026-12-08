@@ -28,7 +28,12 @@ HETERO = {1: (121.7e6, 143.2e6), 2: (91.8e6, 96.0e6), 3: (90.5e6, 93.7e6), 4: (4
           5: (46.5e6, 50.1e6), 6: (58.5e6, 59.9e6), 7: (58.1e6, 61.0e6), 8: (44.0e6, 45.9e6), 9: (38.0e6, 68.3e6),
           10: (39.6e6, 41.6e6), 11: (51.1e6, 54.4e6), 12: (34.7e6, 37.2e6), 13: (0, 18.1e6), 14: (0, 18.2e6),
           15: (0, 19.8e6), 16: (36.3e6, 46.4e6), 17: (22.7e6, 26.9e6), 18: (15.4e6, 20.9e6), 19: (24.4e6, 27.2e6),
-          20: (25.6e6, 30.4e6), 21: (0, 13.0e6), 22: (0, 15.1e6)}
+          20: (25.6e6, 30.4e6), 21: (0, 13.0e6), 22: (0, 15.1e6), 23: (58.1e6, 63.8e6)}  # 23 = chrX
+
+
+def cnum(value):
+    token = str(value).strip().removeprefix("chr")
+    return 23 if token.upper() == "X" else int(token)
 
 
 def parse_gistic(d):
@@ -39,11 +44,11 @@ def parse_gistic(d):
             name = r["Unique Name"].strip()
             if "CN values" in name:
                 continue
-            m = re.match(r"chr(\d+):(\d+)-(\d+)", r["Wide Peak Limits"].strip())
-            p = re.match(r"chr(\d+):(\d+)-(\d+)", r["Peak Limits"].strip())
+            m = re.match(r"chr(\d+|X):(\d+)-(\d+)", r["Wide Peak Limits"].strip())
+            p = re.match(r"chr(\d+|X):(\d+)-(\d+)", r["Peak Limits"].strip())
             rows.append({"subset": Path(d).name.replace("gistic2_", ""), "peak": name,
                          "alteration": "AMP" if name.startswith("Amp") else "DEL",
-                         "cytoband": r["Descriptor"].strip(), "chrom": int(m[1]), "wide_start": int(m[2]),
+                         "cytoband": r["Descriptor"].strip(), "chrom": cnum(m[1]), "wide_start": int(m[2]),
                          "wide_end": int(m[3]), "wide_mb": round((int(m[3]) - int(m[2])) / 1e6, 3),
                          "peak_start": int(p[2]), "peak_end": int(p[3]),
                          "q": r["q values"].strip(), "residual_q": r["Residual q values after removing segments shared with higher peaks"].strip()})
@@ -54,7 +59,7 @@ def long_blocks(d, min_mb=5):
     out = []
     with open(Path(d) / "scores.gistic") as h:
         for r in csv.DictReader(h, delimiter="\t"):
-            c, s, e = int(r["Chromosome"]), int(r["Start"]), int(r["End"])
+            c, s, e = cnum(r["Chromosome"]), int(r["Start"]), int(r["End"])
             if e - s < min_mb * 1e6:
                 continue
             het = HETERO[c]
@@ -70,7 +75,7 @@ def regions(path, chrom_col, start_col, end_col, merge_gap=None, min_len=0):
     out = []
     with open(path) as h:
         for r in csv.DictReader(h, delimiter="\t"):
-            out.append((int(str(r[chrom_col]).replace("chr", "")), int(float(r[start_col])), int(float(r[end_col]))))
+            out.append((cnum(r[chrom_col]), int(float(r[start_col])), int(float(r[end_col]))))
     if merge_gap is not None:
         out.sort()
         merged = []

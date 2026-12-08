@@ -3,8 +3,31 @@ nextflow.enable.dsl = 2
 
 /*
  * Recurrent copy-number driver calling on the audited PDAC WGS cohort (one sample per patient):
- * gap-free hg38 inputs -> GISTIC2 (all / purple_only / no_models) + RUBIC + CRESCENT (amp, del x 22 chr) -> summary.
+ * gap-free hg38 inputs (chr1-22 + chrX as 23, sex-aware; centromere/satellite/PAR masked; < 1 kb segments dropped)
+ * -> GISTIC2 (all / purple_only / no_models) + RUBIC + CRESCENT (amp, del x 23 chr) -> summary.
  */
+
+process LIFTOVER_X {
+    // PCAWG chrX consensus segments GRCh37 -> hg38, same UCSC liftOver version and options as the autosomes
+    container params.container_liftover
+    cpus 1
+    memory '4 GB'
+    publishDir "${params.outdir}/inputs", mode: 'copy'
+
+    input:
+    path raw_bed
+    path chain
+
+    output:
+    path "pcawg_chrX_hg38.lifted.bed", emit: lifted
+    path "pcawg_chrX_hg38.unmapped.bed"
+
+    script:
+    """
+    liftOver -multiple -noSerial -minMatch=0.01 ${raw_bed} ${chain} pcawg_chrX_hg38.lifted.bed pcawg_chrX_hg38.unmapped.bed
+    test -s pcawg_chrX_hg38.lifted.bed
+    """
+}
 
 process PREP_INPUTS {
     tag "${params.prefix}"
@@ -20,6 +43,11 @@ process PREP_INPUTS {
     path pcawg_raw_bed
     path pcawg_metadata
     path pcawg_lifted_bed
+    path purple_raw_x
+    path pcawg_x_raw_bed
+    path pcawg_x_metadata
+    path pcawg_x_lifted_bed
+    path mask
     path fai
 
     output:
@@ -33,8 +61,9 @@ process PREP_INPUTS {
 
     script:
     """
-    prepare_cn_inputs.py --manifest ${manifest} --purple-raw ${purple_raw} --purple-dir ${purple_dir} \\
-        --pcawg-raw-bed ${pcawg_raw_bed} --pcawg-metadata ${pcawg_metadata} --pcawg-lifted-bed ${pcawg_lifted_bed} \\
+    prepare_cn_inputs.py --manifest ${manifest} --purple-raw ${purple_raw} ${purple_raw_x} --purple-dir ${purple_dir} \\
+        --pcawg-raw-bed ${pcawg_raw_bed} ${pcawg_x_raw_bed} --pcawg-metadata ${pcawg_metadata} ${pcawg_x_metadata} \\
+        --pcawg-lifted-bed ${pcawg_lifted_bed} ${pcawg_x_lifted_bed} --mask ${mask} --min-seg-bp ${params.min_seg_bp} \\
         --fai ${fai} --window ${params.liftover_window} --marker-bp ${params.marker_bp} --prefix ${params.prefix}
     """
 }
@@ -339,12 +368,15 @@ workflow {
         return
     }
     def req = ['manifest', 'purple_raw', 'purple_dir', 'pcawg_raw_bed', 'pcawg_metadata', 'pcawg_lifted_bed',
+               'purple_raw_x', 'pcawg_x_raw_bed', 'pcawg_x_metadata', 'liftover_chain', 'cn_mask',
                'fai', 'rubic_genes', 'outdir', 'store']
     req.each { if (!params[it]) error "--${it} is required" }
 
+    lifted_x = LIFTOVER_X(file(params.pcawg_x_raw_bed), file(params.liftover_chain)).lifted
     prep = PREP_INPUTS(file(params.manifest), file(params.purple_raw), file(params.purple_dir, type: 'dir'),
                        file(params.pcawg_raw_bed), file(params.pcawg_metadata), file(params.pcawg_lifted_bed),
-                       file(params.fai))
+                       file(params.purple_raw_x), file(params.pcawg_x_raw_bed), file(params.pcawg_x_metadata), lifted_x,
+                       file(params.cn_mask), file(params.fai))
 
     def subsets = params.gistic_subsets.tokenize(',')
     def diag = ['pcawg_only', 'no_flat'].intersect(subsets)
@@ -362,7 +394,7 @@ workflow {
     bins = CRESCENT_PREP(modes, crescent_src).bins
         .transpose()
         .map { mode, f -> tuple(mode, (f.name =~ /cnv_chr(\d+)\.txt/)[0][1] as int, f) }
-    annotated = CRESCENT_CHROM(bins, crescent_src).annotated.groupTuple(size: 22)
+    annotated = CRESCENT_CHROM(bins, crescent_src).annotated.groupTuple(size: 23)   // chr1-22 + chrX (chr23)
     crescent = CRESCENT_FINAL(annotated, crescent_src).dir
 
     SUMMARIZE(gistic.dir.collect(), rubic.dir, crescent.collect())

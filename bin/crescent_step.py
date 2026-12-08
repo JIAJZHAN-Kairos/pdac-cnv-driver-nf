@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """CRESCENT (BioThinkLab/CRESCENT 812b242) in three steps, unchanged model code.
 
-  prep  MODE ROOT PROJECT              integer CN table already in ROOT/Main_pack/Data/input/PROJECT/ -> 22 chromosome bins
+  prep  MODE ROOT PROJECT              integer CN table already in ROOT/Main_pack/Data/input/PROJECT/ -> 23 chromosome bins (chrX as chr23)
   chrom MODE ROOT PROJECT CHR OUTDIR   inference + integration for one chromosome bin -> OUTDIR/cnv_chrN.txt (with prob)
-  final MODE ROOT PROJECT INDIR OUTDIR 22 annotated bins -> CRESCENT final regions (threshold 0.5)
+  final MODE ROOT PROJECT INDIR OUTDIR 23 annotated bins -> CRESCENT final regions (threshold 0.5)
 
 Same calls as the 2026-09 Gadi wrappers (Result/cnv_driver/workflow/{prepare_crescent_mode,run_crescent_chromosome,
 finalize_crescent}.py); only the project name and paths are parameters, and inference runs on CPU.
@@ -13,6 +13,9 @@ import os
 import shutil
 import sys
 from pathlib import Path
+
+# chr1-22 plus chrX, which the inputs label chr23: CRESCENT itself skips any chromosome named chrX/chrY
+N_CHROM = int(os.environ.get("CRESCENT_N_CHROM", "23"))
 
 
 def enter(root):
@@ -42,8 +45,8 @@ def prep(mode, root, project):
     _standardize_bin_files(out)
     compress(base_input_dir=str(out), output_dir=str(out), include_root=True)
     files = sorted(out.glob("cnv_chr*.txt"))
-    if len(files) != 22 or any(f.stat().st_size == 0 for f in files):
-        raise RuntimeError(f"expected 22 nonempty chromosome bins, found {len(files)}")
+    if len(files) != N_CHROM or any(f.stat().st_size == 0 for f in files):
+        raise RuntimeError(f"expected {N_CHROM} nonempty chromosome bins, found {len(files)}")
     print(f"CRESCENT_{mode.upper()}_PREP_OK")
 
 
@@ -92,7 +95,7 @@ def chrom(mode, root, project, chrom_number, outdir, chunk_size=5000, batch_size
 
 def final(mode, root, project, indir, outdir):
     indir, outdir = Path(indir).resolve(), Path(outdir).resolve()
-    files = [indir / f"cnv_chr{c}.txt" for c in range(1, 23)]
+    files = [indir / f"cnv_chr{c}.txt" for c in range(1, N_CHROM + 1)]
     missing = [str(f) for f in files if not f.is_file() or f.stat().st_size == 0]
     if missing:
         raise RuntimeError(f"missing chromosome results: {missing}")
@@ -102,14 +105,14 @@ def final(mode, root, project, indir, outdir):
     combined.mkdir(parents=True, exist_ok=True)
     for f in files:
         shutil.copy2(f, combined / f.name)
-    to_segment(project, mode, threshold=0.5, chrom_list=range(1, 23))
+    to_segment(project, mode, threshold=0.5, chrom_list=range(1, N_CHROM + 1))
     result = run_dir / "result" / project / mode / f"{project}_om_{mode}.tsv"
     if not result.is_file() or result.stat().st_size == 0:
         raise RuntimeError(f"final CRESCENT result missing: {result}")
     outdir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(result, outdir / result.name)
     (outdir / f"validation_{mode}.json").write_text(json.dumps(
-        {"mode": mode, "chromosomes": 22, "threshold": 0.5, "result": result.name,
+        {"mode": mode, "chromosomes": N_CHROM, "threshold": 0.5, "result": result.name,
          "result_bytes": result.stat().st_size}, indent=2) + "\n")
     print(f"CRESCENT_{mode.upper()}_FINAL_OK")
 
