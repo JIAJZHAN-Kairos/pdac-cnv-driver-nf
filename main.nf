@@ -329,6 +329,15 @@ process RNA_SUPPORT {
 }
 
 workflow {
+    if (params.rna_only) {
+        // RNA support from the published caller outputs in params.outdir (no caller rerun)
+        def o = params.outdir
+        RNA_SUPPORT(file("${o}/gistic2_all", type: 'dir'), file("${o}/rubic", type: 'dir'),
+                    [file("${o}/crescent/amp", type: 'dir'), file("${o}/crescent/del", type: 'dir')],
+                    file(params.pc_genes), file(params.technical_peaks), file(params.rna_pairing),
+                    file(params.expr_local), file(params.expr_paca_au), file(params.expr_paca_ca))
+        return
+    }
     def req = ['manifest', 'purple_raw', 'purple_dir', 'pcawg_raw_bed', 'pcawg_metadata', 'pcawg_lifted_bed',
                'fai', 'rubic_genes', 'outdir', 'store']
     req.each { if (!params[it]) error "--${it} is required" }
