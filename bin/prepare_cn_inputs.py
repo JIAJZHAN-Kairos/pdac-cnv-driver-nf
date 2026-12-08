@@ -13,7 +13,7 @@ Differences from the 2026-09 571-sample preparation (Result/cnv_driver/workflow/
      segment-joining rule treats PURPLE and PCAWG segments alike.
   4. (2026-12-08) chrX is included as chromosome 23, sex-aware: for male samples (manifest column `sex`) the expected
      chrX copy number is ploidy / 2, so Seg.CN = log2(CN / (ploidy / 2)) and the CRESCENT integer CN is doubled.
-  5. (2026-12-08, --mask) regions in the mask (centromeres, satellite heterochromatin, acrocentric stalks, chrX PAR)
+  5. (2026-12-08, --mask) regions in the mask (centromere models, satellite heterochromatin, acrocentric p arms, chrX PAR)
      are removed from every sample. Each chromosome is split into the unmasked blocks between them; bridging and
      end extension happen inside a block, never across a masked region. A block with no segment in a sample takes
      the copy number of the nearest segment on the same chromosome (fill_empty_block; audited).

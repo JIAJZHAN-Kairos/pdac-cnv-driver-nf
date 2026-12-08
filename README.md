@@ -31,8 +31,14 @@ A review on 2026-12-07 found two problems with the earlier 571-sample run.
     `Seg.CN = log2(CN / (ploidy / 2))`, and the CRESCENT integer copy numbers are doubled.
   - CRESCENT skips any chromosome named chrX, so its input labels chrX as `chr23`.
 - **Masking (`cn_mask`, since 2026-12-08).** Regions are removed from every sample before calling:
-  - hg38 cytoband `acen`, `gvar` and `stalk` bands (centromeres, satellite heterochromatin, acrocentric stalks);
+  - UCSC hg38 centromere models (`centromeres` table), from the first to the last model of each chromosome;
+  - UCSC hg38 gap-table `heterochromatin` (1q12, 9q12, 16q11.2 and small centromere flanks);
+  - the short arms of the acrocentrics 13, 14, 15, 21 and 22, from base 1 to the centromere;
   - the chrX pseudo-autosomal regions, extended to the chromosome ends.
+
+  Do not use cytoband `acen`/`gvar` bands: they are coarse. The gvar bands 3q11.2, 19p12 and 19q12 are gene-rich
+  euchromatin (19q12 holds CCNE1), and the acen bands cover genes such as ROCK1, FRYL and IL17RA. The 2026-12-08 run
+  that used them (cnv535x_20261208) lost CCNE1 and gained a 13 Mb 19q13.11 peak at the mask edge.
 
   Each chromosome is split into the unmasked blocks between these regions.
 - **Short segments.** Segments under `min_seg_bp` (1 kb) after clipping to the blocks are dropped. Their sequence is
