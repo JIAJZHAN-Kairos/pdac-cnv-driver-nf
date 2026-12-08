@@ -6,8 +6,9 @@ if (!length(args) %in% c(6, 7)) stop("usage: run_rubic.R SEG MARKERS SAMPLES GEN
 seg <- args[[1]]; markers <- args[[2]]; samples <- args[[3]]; genes <- args[[4]]
 output_dir <- args[[5]]; r_lib <- args[[6]]
 # RUBIC's ensure.min.probes adds grid markers only when a sample has fewer probes than min.probes, and that branch
-# fails (data.table length mismatch) when the merge adds different numbers of rows per sample. 260000 = the 571 run;
-# the chrX + mask run has 259,857 probes per sample and uses 250000, which skips the branch (as the 535 run did).
+# fails (data.table length mismatch) when the merge adds different numbers of rows per sample. 260000 = the 571 run
+# (the 535 run had more probes than that, so the branch was skipped). The chrX + mask run has fewer native probes
+# (segment boundaries) and failed with 260000 and with 250000; it uses 1, which always skips the branch.
 min_probes <- if (length(args) == 7) as.numeric(args[[7]]) else 260000
 dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
 .libPaths(c(r_lib, .libPaths()))
