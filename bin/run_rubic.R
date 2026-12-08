@@ -2,9 +2,13 @@
 # RUBIC 1.0.2 (NKI-CCB/RUBIC d34d5b8) on a seg file. Same parameters and the same guards as the
 # 2026-09 Gadi paper-parity run (Result/cnv_driver/workflow/run_rubic_paper_parity.R); input paths are arguments here.
 args <- commandArgs(trailingOnly = TRUE)
-if (length(args) != 6) stop("usage: run_rubic.R SEG MARKERS SAMPLES GENES OUTDIR R_LIB")
+if (!length(args) %in% c(6, 7)) stop("usage: run_rubic.R SEG MARKERS SAMPLES GENES OUTDIR R_LIB [MIN_PROBES]")
 seg <- args[[1]]; markers <- args[[2]]; samples <- args[[3]]; genes <- args[[4]]
 output_dir <- args[[5]]; r_lib <- args[[6]]
+# RUBIC's ensure.min.probes adds grid markers only when a sample has fewer probes than min.probes, and that branch
+# fails (data.table length mismatch) when the merge adds different numbers of rows per sample. 260000 = the 571 run;
+# the chrX + mask run has 259,857 probes per sample and uses 250000, which skips the branch (as the 535 run did).
+min_probes <- if (length(args) == 7) as.numeric(args[[7]]) else 260000
 dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
 .libPaths(c(r_lib, .libPaths()))
 suppressPackageStartupMessages(library(RUBIC))
@@ -64,7 +68,7 @@ lockBinding("max.mode", rubic_ns)
 
 result <- rubic(
   fdr = 0.25, seg.cna = seg, markers = markers, samples = samples, genes = genes,
-  amp.level = 0.1, del.level = -0.1, min.seg.markers = 1, min.probes = 260000, focal.threshold = 1e7,
+  amp.level = 0.1, del.level = -0.1, min.seg.markers = 1, min.probes = min_probes, focal.threshold = 1e7,
   seg.cna.header = TRUE, markers.header = TRUE, samples.header = FALSE,
   col.sample = 1, col.chromosome = 2, col.start = 3, col.end = 4, col.log.ratio = 6
 )

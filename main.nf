@@ -205,7 +205,7 @@ process RUBIC {
 
     script:
     """
-    run_rubic.R ${seg} ${markers} ${samples} ${genes} rubic ${rlib}
+    run_rubic.R ${seg} ${markers} ${samples} ${genes} rubic ${rlib} ${params.rubic_min_probes}
     """
 }
 
