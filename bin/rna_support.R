@@ -112,7 +112,8 @@ rm(cn_dt)
 
 max_na <- function(v) if (all(is.na(v))) NA_real_ else max(v, na.rm = TRUE)
 load_expression <- function(path, local) {
-  x <- fread(path, na.strings = c("", "NA"), showProgress = FALSE)
+  x <- if (grepl("\\.gz$", path)) fread(cmd = paste("gzip -cd", shQuote(path)), na.strings = c("", "NA"), showProgress = FALSE)
+       else fread(path, na.strings = c("", "NA"), showProgress = FALSE)  # no R.utils in the container
   id_col <- names(x)[1]
   if (local) {
     setnames(x, id_col, "gene")
