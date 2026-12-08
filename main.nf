@@ -300,6 +300,34 @@ process SUMMARIZE {
     """
 }
 
+process RNA_SUPPORT {
+    container params.container_r
+    cpus 2
+    memory '16 GB'
+    publishDir "${params.outdir}/rna_support", mode: 'copy'
+
+    input:
+    path gistic_all
+    path rubic
+    path crescent_dirs, stageAs: 'crescent/*'
+    path genes
+    path technical
+    path pairing
+    path local_tpm
+    path paca_au
+    path paca_ca
+
+    output:
+    path "*.tsv"
+    path "validation.txt"
+
+    script:
+    """
+    rna_support.R ${gistic_all} ${rubic} crescent/amp/${params.project}_om_amp.tsv crescent/del/${params.project}_om_del.tsv \
+        ${genes} ${technical} ${pairing} ${local_tpm} ${paca_au} ${paca_ca}
+    """
+}
+
 workflow {
     def req = ['manifest', 'purple_raw', 'purple_dir', 'pcawg_raw_bed', 'pcawg_metadata', 'pcawg_lifted_bed',
                'fai', 'rubic_genes', 'outdir', 'store']
@@ -329,4 +357,10 @@ workflow {
     crescent = CRESCENT_FINAL(annotated, crescent_src).dir
 
     SUMMARIZE(gistic.dir.collect(), rubic.dir, crescent.collect())
+
+    if (params.rna_pairing) {
+        gistic_all = gistic.dir.filter { it.name == 'gistic2_all' }
+        RNA_SUPPORT(gistic_all, rubic.dir, crescent.collect(), file(params.pc_genes), file(params.technical_peaks),
+                    file(params.rna_pairing), file(params.expr_local), file(params.expr_paca_au), file(params.expr_paca_ca))
+    }
 }
